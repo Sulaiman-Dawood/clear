@@ -13,6 +13,7 @@ use crate::hotkeys;
 use crate::llm::{self, ProviderPreset, PROVIDER_PRESETS};
 use crate::popup::{self, Mode};
 use crate::settings::{default_hotkeys, Settings};
+use crate::updater::{self, UpdateStatus};
 use crate::{guard, secrets, winsys, AppState};
 
 // ---------- popup ----------
@@ -50,6 +51,9 @@ pub fn popup_present(
         }
         p.presented = true;
         p.mode = if toast { Mode::Toast } else { Mode::Menu };
+        if focus {
+            p.shown_at = Some(Instant::now());
+        }
         (p.anchor, already_shown, p.flipped && !p.user_moved)
     };
     if let Some(win) = popup::window(&app) {
@@ -360,6 +364,21 @@ pub fn open_repo() -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let result = std::process::Command::new("xdg-open").arg(REPO_URL).spawn();
     result.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_update_status(state: State<'_, AppState>) -> UpdateStatus {
+    guard(&state.update).clone()
+}
+
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle) -> Result<UpdateStatus, String> {
+    updater::check(&app).await
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install_now(&app).await
 }
 
 #[tauri::command]

@@ -23,6 +23,10 @@ pub struct Preset {
     pub instruction: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -43,6 +47,9 @@ pub struct Settings {
     pub custom_presets: Vec<Preset>,
     pub history_enabled: bool,
     pub launch_at_login: bool,
+    /// Automatically download and install new releases from GitHub.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// "system" (follow Windows), "light" or "dark".
     pub theme: String,
 }
@@ -69,6 +76,7 @@ impl Default for Settings {
             custom_presets: Vec::new(),
             history_enabled: false,
             launch_at_login: false,
+            auto_update: true,
             theme: "system".into(),
         }
     }

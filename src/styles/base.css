@@ -47,6 +47,19 @@ select {
   stroke-linejoin: round;
 }
 
+.logo-tile {
+  fill: var(--color-ink);
+}
+
+.logo-mark {
+  fill: none;
+  stroke: var(--color-on-ink);
+}
+
+.logo-dot {
+  fill: #e7000b;
+}
+
 /* ---------- Buttons: pill geometry, 18px radius ---------- */
 .btn {
   display: inline-flex;

@@ -137,6 +137,7 @@ pub fn hide_popup(app: &AppHandle) {
         p.mode = Mode::Hidden;
         p.pending = 0;
         p.presented = false;
+        p.shown_at = None;
     }
     if let Some(win) = popup::window(app) {
         let raw = popup::raw_hwnd(&win);
@@ -178,10 +179,15 @@ fn present_fallback(app: &AppHandle, id: u64, focus: bool) {
             } else {
                 popup::place_toast(&win, anchor, 300.0, 72.0);
             }
+            {
+                let mut p = guard(&state.popup);
+                p.presented = true;
+                p.mode = if focus { Mode::Menu } else { Mode::Toast };
+                if focus {
+                    p.shown_at = Some(Instant::now());
+                }
+            }
             popup::show(&win, focus);
-            let mut p = guard(&state.popup);
-            p.presented = true;
-            p.mode = if focus { Mode::Menu } else { Mode::Toast };
         }
     });
 }

@@ -6,6 +6,7 @@
 //!   shortcut (e.g. Fix) works, so the user's app keeps the keyboard.
 
 use serde::Serialize;
+use std::time::Instant;
 use tauri::{AppHandle, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
 
 use crate::winsys;
@@ -44,6 +45,8 @@ pub struct PopupState {
     pub flipped: bool,
     /// The current request is on screen (as a loading card or for real).
     pub presented: bool,
+    /// When the popup menu was last shown, to ignore transient focus bounces.
+    pub shown_at: Option<Instant>,
 }
 
 /// Resize after the content changed without the window jumping around:
@@ -51,7 +54,8 @@ pub struct PopupState {
 /// caret), stay on screen, and move + resize in a single step.
 pub fn resize_anchored(win: &WebviewWindow, width: f64, height: f64, keep_bottom: bool) {
     let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else { return };
-    let scale = win.scale_factor().unwrap_or(1.0);
+    let scale = winsys::monitor_scale_at(pos.x, pos.y)
+        .unwrap_or_else(|| win.scale_factor().unwrap_or(1.0));
     let w = (width * scale).round() as i32;
     let h = (height * scale).round() as i32;
     if w == size.width as i32 && h == size.height as i32 {
@@ -68,7 +72,8 @@ pub fn resize_anchored(win: &WebviewWindow, width: f64, height: f64, keep_bottom
 /// Returns the height it got, in CSS pixels.
 pub fn grow_down(win: &WebviewWindow, width: f64, height: f64) -> f64 {
     let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else { return height };
-    let scale = win.scale_factor().unwrap_or(1.0);
+    let scale = winsys::monitor_scale_at(pos.x, pos.y)
+        .unwrap_or_else(|| win.scale_factor().unwrap_or(1.0));
     let w = (width * scale).round() as i32;
     let (_, _, _, bottom) = winsys::work_area_at(pos.x + w / 2, pos.y + 10);
     let room = (bottom - pos.y).max(size.height as i32);

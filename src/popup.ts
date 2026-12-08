@@ -222,7 +222,7 @@ function renderLangs(filter = "") {
                       `<button class="lang-item" data-lang="${esc(l.name)}"><span>${esc(l.name)}</span><span class="code">${esc(l.code)}</span></button>`,
                   )
                   .join("")
-              : `<div class="muted" style="padding: 8px 10px">No match. Press Enter to translate to “${esc(filter)}”.</div>`
+              : `<div class="muted lang-empty">No match. Press Enter to translate to “${esc(filter)}”.</div>`
           }
         </div>
       </div>
@@ -347,7 +347,7 @@ function renderResult() {
     const meta = `<div class="result-meta">${esc(metaText)}</div>`;
     // Fixed height; drag the corner grip to make it bigger or smaller.
     const content = `
-      <div class="result-wrap" id="result-wrap" style="height:${resultHeight}px">
+      <div class="result-wrap" id="result-wrap">
         ${inner}
         <button class="grip" data-grip title="Drag to resize · double-click to reset" aria-label="Resize output">${icon("grip")}</button>
       </div>
@@ -393,6 +393,7 @@ function renderResult() {
     g.text = out.value;
     syncGripSide();
   });
+  setResultHeight(resultHeight);
   syncGripSide();
   if (g.status !== "streaming") focusDefault();
 }
@@ -410,7 +411,7 @@ function wordCount(text: string): string {
 
 // ---------- resizable output ----------
 
-const DEFAULT_RESULT_HEIGHT = 140;
+const DEFAULT_RESULT_HEIGHT = 104;
 const MIN_RESULT_HEIGHT = 80;
 const MAX_RESULT_HEIGHT = 640;
 
@@ -437,7 +438,9 @@ root.addEventListener("pointerdown", (e) => {
   const grip = (e.target as HTMLElement).closest<HTMLElement>("[data-grip]");
   if (!grip || e.button !== 0) return;
   e.preventDefault();
-  const startY = e.screenY;
+  // Use clientY (not screenY): grow_down keeps the window's top edge fixed, so
+  // clientY is immune to WebView2 screenY DPI/capture coordinate jumps.
+  const startY = e.clientY;
   const startH = resultHeight;
   grip.setPointerCapture(e.pointerId);
   // Grow the window once, up front, to the largest size the drag can reach,
@@ -451,19 +454,28 @@ root.addEventListener("pointerdown", (e) => {
   });
   let frame = 0;
   let wanted = startH;
+  let ended = false;
   const move = (ev: PointerEvent) => {
-    wanted = Math.min(limit, startH + (ev.screenY - startY));
+    if (ended) return;
+    if ((ev.buttons & 1) === 0) {
+      up();
+      return;
+    }
+    wanted = Math.min(limit, startH + (ev.clientY - startY));
     if (!frame) {
       frame = requestAnimationFrame(() => {
         frame = 0;
-        setResultHeight(wanted);
+        if (!ended) setResultHeight(wanted);
       });
     }
   };
   const up = () => {
+    if (ended) return;
+    ended = true;
     grip.removeEventListener("pointermove", move);
     grip.removeEventListener("pointerup", up);
     grip.removeEventListener("pointercancel", up);
+    grip.removeEventListener("lostpointercapture", up);
     cancelAnimationFrame(frame);
     setResultHeight(wanted);
     // Shrink the window back around the card.
@@ -475,6 +487,7 @@ root.addEventListener("pointerdown", (e) => {
   grip.addEventListener("pointermove", move);
   grip.addEventListener("pointerup", up);
   grip.addEventListener("pointercancel", up);
+  grip.addEventListener("lostpointercapture", up);
 });
 
 root.addEventListener("dblclick", (e) => {

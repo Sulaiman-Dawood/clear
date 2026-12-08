@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
 use crate::settings::Settings;
-use crate::{actions, chord};
+use crate::{actions, chord, winsys};
 use crate::{flows, guard, AppState};
 
 /// Can a shortcut be bound to this action id?
@@ -84,6 +84,10 @@ pub fn handle(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
         return;
     }
     let Some(action) = guard(&state.hotkey_map).get(&shortcut.id()).cloned() else { return };
+    // Immediately mask Alt/Win while still held so browsers and other apps
+    // don't activate their menu bar or Start menu when the user releases the
+    // shortcut keys.
+    winsys::mask_menu_key();
     if action == "menu" {
         return flows::open_menu(app, true);
     }

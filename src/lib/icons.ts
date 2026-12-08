@@ -50,5 +50,5 @@ export function icon(name: string, cls = "icon"): string {
 
 /** The Clear mark: an ink tile with a light "C" and a small red spark (inverted in dark mode). */
 export function logo(size = 20): string {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect x="48" y="48" width="928" height="928" rx="232" style="fill: var(--color-ink)"/><path d="M668 372a210 210 0 1 0 0 280" fill="none" style="stroke: var(--color-on-ink)" stroke-width="92" stroke-linecap="round"/><circle cx="752" cy="300" r="52" fill="#e7000b"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect class="logo-tile" x="48" y="48" width="928" height="928" rx="232"/><path class="logo-mark" d="M668 372a210 210 0 1 0 0 280" stroke-width="92" stroke-linecap="round"/><circle class="logo-dot" cx="752" cy="300" r="52"/></svg>`;
 }

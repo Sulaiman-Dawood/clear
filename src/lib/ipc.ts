@@ -74,6 +74,7 @@ export interface Settings {
   customPresets: Preset[];
   historyEnabled: boolean;
   launchAtLogin: boolean;
+  autoUpdate: boolean;
   theme: "system" | "light" | "dark";
 }
 
@@ -118,6 +119,12 @@ export interface TestResult {
   reply: string;
 }
 
+export interface UpdateStatus {
+  state: "idle" | "checking" | "up-to-date" | "available" | "downloading" | "installing" | "error";
+  latestVersion: string | null;
+  message: string;
+}
+
 export const api = {
   popupSync: () => invoke<OpenPayload | null>("popup_sync"),
   popupPresent: (id: number, width: number, height: number, focus: boolean, placement: "menu" | "toast") =>
@@ -146,6 +153,9 @@ export const api = {
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   openConfigDir: () => invoke<void>("open_config_dir"),
   openRepo: () => invoke<void>("open_repo"),
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+  checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
   resetAll: () => invoke<AppInfo>("reset_all"),
   openMenu: () => invoke<void>("open_menu_from_settings"),
   showSettings: (section?: string) => invoke<void>("show_settings", { section }),

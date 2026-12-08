@@ -211,8 +211,8 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, LASTINPUTINFO, VIRTUAL_KEY, VK_A, VK_C, VK_CONTROL,
-        VK_INSERT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-        VK_V,
+        VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CallWindowProcW, GetClientRect, GetCursorPos, GetForegroundWindow,
@@ -304,11 +304,31 @@ mod imp {
         unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
     }
 
+    /// Unassigned Win32 virtual key (same technique as AutoHotkey's #MenuMaskKey)
+    /// used to suppress browser/Windows Alt menu-bar activation and Win Start
+    /// menu activation without typing any character.
+    const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+    /// If Alt or Win is currently held (e.g. during a global hotkey), inject a
+    /// harmless unassigned key so releasing Alt/Win doesn't focus the browser's
+    /// menu bar or open the Start menu.
+    pub fn mask_menu_key() {
+        if key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU) || key_down(VK_LWIN) || key_down(VK_RWIN) {
+            let inputs = [key_input(VK_MENU_MASK, false), key_input(VK_MENU_MASK, true)];
+            unsafe {
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
     /// Wait until the user lets go of Shift/Alt/Win/Ctrl from the hotkey,
-    /// so our synthetic Ctrl+C isn't seen as Ctrl+Shift+C.
+    /// so our synthetic Ctrl+C isn't seen as Ctrl+Shift+C or Ctrl+Alt+C.
     fn wait_for_modifiers_released(timeout: Duration) {
         let start = Instant::now();
-        let mods = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_CONTROL];
+        let mods = [
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
+            VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+        ];
         while start.elapsed() < timeout {
             if !mods.iter().any(|&m| key_down(m)) {
                 return;
@@ -332,20 +352,37 @@ mod imp {
         }
     }
 
-    /// Send Ctrl+<key>, releasing any modifiers the user is still holding.
+    /// Send Ctrl+<key>, cleanly releasing any conflicting modifiers first so
+    /// apps (especially browsers) never see Ctrl+Shift+C or Alt menu triggers.
     fn send_ctrl_combo(key: VIRTUAL_KEY) {
-        let mut inputs = Vec::new();
+        let mut release = Vec::new();
+        let alt_or_win = key_down(VK_LMENU) || key_down(VK_RMENU) || key_down(VK_LWIN) || key_down(VK_RWIN);
+        if alt_or_win {
+            release.push(key_input(VK_MENU_MASK, false));
+            release.push(key_input(VK_MENU_MASK, true));
+        }
         for m in [VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN] {
             if key_down(m) {
-                inputs.push(key_input(m, true));
+                release.push(key_input(m, true));
             }
         }
-        inputs.push(key_input(VK_CONTROL, false));
-        inputs.push(key_input(key, false));
-        inputs.push(key_input(key, true));
-        inputs.push(key_input(VK_CONTROL, true));
+        if !release.is_empty() {
+            unsafe {
+                SendInput(&release, std::mem::size_of::<INPUT>() as i32);
+            }
+            // Give the target app's input queue a moment to process the
+            // modifier releases before sending Ctrl+<key>.
+            sleep(Duration::from_millis(20));
+        }
+
+        let combo = [
+            key_input(VK_CONTROL, false),
+            key_input(key, false),
+            key_input(key, true),
+            key_input(VK_CONTROL, true),
+        ];
         unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            SendInput(&combo, std::mem::size_of::<INPUT>() as i32);
         }
     }
 
@@ -408,9 +445,9 @@ mod imp {
     fn capture_selection_with_timeout(target: isize, timeout: Duration) -> Option<String> {
         let saved = snapshot_clipboard();
         let before = clipboard_seq();
-        // Most people let go of the shortcut within ~100 ms. Don't wait longer:
-        // send_ctrl_combo releases any modifier that's still held.
-        wait_for_modifiers_released(Duration::from_millis(150));
+        // Wait up to 400 ms for the user to let go of the shortcut keys
+        // (returns immediately once released, typically in ~60-150 ms).
+        wait_for_modifiers_released(Duration::from_millis(400));
         let copy_key = if is_terminal_window(target) { VK_INSERT } else { VK_C };
         send_ctrl_combo(copy_key);
 
@@ -458,15 +495,46 @@ mod imp {
                 return true;
             }
             let current = GetCurrentThreadId();
+            let target_thread = GetWindowThreadProcessId(h, None);
             let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-            let attached = fg_thread != 0
+
+            // Attach both the calling thread and the target window's GUI thread
+            // to the foreground thread so Windows grants foreground focus even
+            // when called from a Tauri IPC/worker thread.
+            let att_cur_fg = fg_thread != 0
                 && fg_thread != current
                 && AttachThreadInput(current, fg_thread, true).as_bool();
-            let _ = SetForegroundWindow(h);
+            let att_tgt_fg = fg_thread != 0
+                && target_thread != 0
+                && target_thread != fg_thread
+                && target_thread != current
+                && AttachThreadInput(target_thread, fg_thread, true).as_bool();
+            let att_cur_tgt = target_thread != 0
+                && target_thread != current
+                && AttachThreadInput(current, target_thread, true).as_bool();
+
             let _ = BringWindowToTop(h);
-            if attached {
+            let _ = SetForegroundWindow(h);
+
+            // If Windows' foreground lock still rejected SetForegroundWindow,
+            // inject a harmless unassigned key (never Alt!) and retry.
+            if GetForegroundWindow() != h {
+                let inputs = [key_input(VK_MENU_MASK, false), key_input(VK_MENU_MASK, true)];
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                let _ = BringWindowToTop(h);
+                let _ = SetForegroundWindow(h);
+            }
+
+            if att_cur_tgt {
+                let _ = AttachThreadInput(current, target_thread, false);
+            }
+            if att_tgt_fg {
+                let _ = AttachThreadInput(target_thread, fg_thread, false);
+            }
+            if att_cur_fg {
                 let _ = AttachThreadInput(current, fg_thread, false);
             }
+
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(400) {
                 if GetForegroundWindow() == h {
@@ -947,6 +1015,7 @@ mod imp_other {
     pub fn window_exe(_: isize) -> Option<String> { None }
     pub fn is_terminal_window(_: isize) -> bool { false }
     pub fn last_input_tick() -> u32 { 0 }
+    pub fn mask_menu_key() {}
     pub fn capture_selection(_: isize) -> Option<String> { None }
     pub fn verify_selection(_: isize) -> Option<String> { None }
     pub fn capture_all_in_field(_: isize) -> Option<String> { None }

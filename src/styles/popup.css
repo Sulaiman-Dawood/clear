@@ -264,6 +264,10 @@ body.popup-body {
   color: var(--color-mid-gray);
 }
 
+.lang-empty {
+  padding: 8px 10px;
+}
+
 /* ---------- Result view ---------- */
 .status {
   display: inline-flex;
@@ -304,6 +308,7 @@ body.popup-body {
 .result-wrap {
   position: relative;
   flex: none;
+  height: 104px;
 }
 
 /* The grip sits in the scrollbar's corner: bottom-right for left-to-right

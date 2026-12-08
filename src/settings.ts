@@ -4,7 +4,15 @@ import "@fontsource-variable/geist";
 import "./styles/settings.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errorMessage, type AppInfo, type HistoryEntry, type ProviderPreset, type Settings } from "./lib/ipc";
+import {
+  api,
+  errorMessage,
+  type AppInfo,
+  type HistoryEntry,
+  type ProviderPreset,
+  type Settings,
+  type UpdateStatus,
+} from "./lib/ipc";
 import { icon, logo } from "./lib/icons";
 import { $, esc, formatAccelerator, lockDownWebview } from "./lib/dom";
 import { LANGUAGES } from "./lib/languages";
@@ -41,6 +49,7 @@ const loadedModels: Record<string, string[]> = {};
 let modelsLoading = false;
 let modelsError = "";
 let resetArmed = false;
+let updateStatus: UpdateStatus = { state: "idle", latestVersion: null, message: "" };
 
 const settings = (): Settings => info.settings;
 const activePreset = (): ProviderPreset =>
@@ -539,12 +548,46 @@ function renderHistory(): string {
 }
 
 function renderAbout(): string {
+  const s = settings();
+  const busy =
+    updateStatus.state === "checking" ||
+    updateStatus.state === "downloading" ||
+    updateStatus.state === "installing";
+  const updateDesc =
+    updateStatus.message || `Current version ${info.version}. Updates are downloaded from GitHub Releases.`;
+  const updateBtn =
+    updateStatus.state === "available"
+      ? `<button class="btn btn-sm btn-primary" data-install-update>Install ${esc(updateStatus.latestVersion ?? "")}</button>`
+      : `<button class="btn btn-sm btn-outline" data-check-update ${busy ? "disabled" : ""}>${
+          updateStatus.state === "checking"
+            ? "Checking…"
+            : updateStatus.state === "downloading"
+              ? "Downloading…"
+              : updateStatus.state === "installing"
+                ? "Installing…"
+                : "Check for updates"
+        }</button>`;
+
   return `
     <div class="about-hero">
       ${logo(64)}
       <div class="name">Clear</div>
       <div class="muted">Version ${esc(info.version)} · Select. Shortcut. Better text.</div>
       <button class="link-btn" data-open-repo title="github.com/Sulaiman-Dawood/clear">${icon("github")}View on GitHub</button>
+    </div>
+    <div class="caption section-title">Updates</div>
+    <div class="card flush">
+      <div class="row">
+        <div class="text"><div class="title">Automatic updates</div>
+          <div class="desc">Automatically download and install new releases from GitHub.</div></div>
+        <div class="control"><label class="switch"><input type="checkbox" data-toggle="autoUpdate" ${s.autoUpdate ? "checked" : ""} /><span></span></label></div>
+      </div>
+      <div class="row">
+        <span class="row-icon">${icon("refresh")}</span>
+        <div class="text"><div class="title">GitHub releases</div>
+          <div class="desc ${updateStatus.state === "error" ? "error-text" : ""}">${esc(updateDesc)}</div></div>
+        <div class="control">${updateBtn}</div>
+      </div>
     </div>
     <div class="caption section-title">Your data</div>
     <div class="card flush">
@@ -561,7 +604,7 @@ function renderAbout(): string {
       <div class="row">
         <span class="row-icon">${icon("globe")}</span>
         <div class="text"><div class="title">Network</div>
-          <div class="desc">Clear only talks to the AI provider you pick. No accounts, no analytics.</div></div>
+          <div class="desc">Clear talks to the AI provider you pick, and checks GitHub for updates when enabled. No accounts, no analytics.</div></div>
       </div>
     </div>
     <div class="card flush">
@@ -812,6 +855,22 @@ document.addEventListener("click", async (e) => {
   }
   if ("openDir" in d) return void api.openConfigDir();
   if ("openRepo" in d) return void api.openRepo();
+  if ("checkUpdate" in d) {
+    try {
+      updateStatus = await api.checkForUpdate();
+    } catch (e) {
+      updateStatus = { state: "error", latestVersion: null, message: errorMessage(e) };
+    }
+    return render();
+  }
+  if ("installUpdate" in d) {
+    try {
+      await api.installUpdate();
+    } catch (e) {
+      updateStatus = { ...updateStatus, state: "error", message: errorMessage(e) };
+    }
+    return render();
+  }
   if ("resetAll" in d) {
     if (!resetArmed) {
       resetArmed = true;
@@ -916,10 +975,16 @@ let pendingSection: Section | null = null;
 
 async function init() {
   info = await api.getAppInfo();
+  updateStatus = await api.getUpdateStatus().catch(() => updateStatus);
   if (pendingSection) section = pendingSection;
   else if (needsSetup()) section = "provider";
   render();
 }
+
+void listen<UpdateStatus>("update-status", (e) => {
+  updateStatus = e.payload;
+  if (info && section === "about") render();
+});
 
 void listen<string>("navigate", (e) => {
   if (!SECTIONS.some((s) => s.id === e.payload)) return;

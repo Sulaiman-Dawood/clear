@@ -10,6 +10,7 @@ mod llm;
 mod popup;
 mod secrets;
 mod settings;
+mod updater;
 mod winsys;
 
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +46,7 @@ pub struct AppState {
     pub direct_running: AtomicBool,
     /// The user asked to cancel the running in-place shortcut.
     pub direct_cancel: AtomicBool,
+    pub update: Mutex<updater::UpdateStatus>,
     counter: AtomicU64,
     pub http: reqwest::Client,
 }
@@ -119,6 +121,7 @@ pub fn run() {
                 busy: AtomicBool::new(false),
                 direct_running: AtomicBool::new(false),
                 direct_cancel: AtomicBool::new(false),
+                update: Mutex::new(updater::UpdateStatus::idle()),
                 counter: AtomicU64::new(0),
                 http: llm::http_client(),
             });
@@ -134,6 +137,7 @@ pub fn run() {
 
             hotkeys::register_all(app.handle());
             apply_theme(app.handle(), &settings.theme);
+            updater::spawn_background_loop(app.handle());
 
             let ask = MenuItem::with_id(app, "ask", "Ask Clear…", true, None::<&str>)?;
             let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
@@ -189,8 +193,14 @@ pub fn run() {
             }
             WindowEvent::Focused(false) if window.label() == popup::LABEL => {
                 let state = window.app_handle().state::<AppState>();
-                let in_menu = guard(&state.popup).mode == Mode::Menu;
-                if in_menu {
+                let (in_menu, just_shown) = {
+                    let p = guard(&state.popup);
+                    let recent = p
+                        .shown_at
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350));
+                    (p.mode == Mode::Menu, recent)
+                };
+                if in_menu && !just_shown && !winsys::is_own_window(winsys::foreground_window()) {
                     flows::hide_popup(window.app_handle());
                 }
             }
@@ -222,6 +232,9 @@ pub fn run() {
             commands::copy_text,
             commands::open_config_dir,
             commands::open_repo,
+            commands::get_update_status,
+            commands::check_for_update,
+            commands::install_update,
             commands::reset_all,
             commands::open_menu_from_settings,
             commands::show_settings,

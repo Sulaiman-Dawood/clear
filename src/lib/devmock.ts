@@ -105,7 +105,7 @@ export function install(page: "popup" | "settings") {
               { id: "ollama", name: "Ollama (local)", wire: "openAi", baseUrl: "http://localhost:11434/v1", defaultModel: "", needsKey: false, local: true, suggestedModels: [], keyHint: "Runs on this computer" },
             ],
             catalog: sampleOpen.actions,
-            version: "1.2.0",
+            version: "1.2.1",
             configDir: "C:\\Users\\you\\AppData\\Roaming\\app.clear.writer",
             keychainService: "app.clear.writer",
           } satisfies AppInfo;
@@ -126,7 +126,7 @@ export function install(page: "popup" | "settings") {
           return [{ ts: Date.now() - 120000, action: "Fix", input: SAMPLE, output: FIXED }];
         case "get_update_status":
         case "check_for_update":
-          return { state: "up-to-date", latestVersion: "1.2.0", message: "You're on the latest version (1.2.0)." };
+          return { state: "up-to-date", latestVersion: "1.2.1", message: "You're on the latest version (1.2.1)." };
         case "install_update":
           return null;
         default:

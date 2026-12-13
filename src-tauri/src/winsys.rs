@@ -412,17 +412,29 @@ mod imp {
         let before = clipboard_seq();
         wait_for_modifiers_released(Duration::from_millis(150));
         send_ctrl_combo(VK_A);
-        sleep(Duration::from_millis(35));
+        // Rich web/Electron editors (ProseMirror, Lexical, Slate, Word, etc.)
+        // update their selection asynchronously after Ctrl+A, so give them a
+        // moment before sending Ctrl+C.
+        sleep(Duration::from_millis(80));
         send_ctrl_combo(VK_C);
 
-        let start = Instant::now();
-        let mut changed = false;
-        while start.elapsed() < Duration::from_millis(280) {
-            if clipboard_seq() != before {
-                changed = true;
-                break;
+        let wait_for_change = |limit: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < limit {
+                if clipboard_seq() != before {
+                    return true;
+                }
+                sleep(Duration::from_millis(4));
             }
-            sleep(Duration::from_millis(4));
+            false
+        };
+
+        let mut changed = wait_for_change(Duration::from_millis(260));
+        if !changed {
+            // If the editor was still finishing Ctrl+A when the first Ctrl+C
+            // arrived, retry Ctrl+C once before concluding the field is empty.
+            send_ctrl_combo(VK_C);
+            changed = wait_for_change(Duration::from_millis(220));
         }
 
         let mut text = None;
@@ -891,7 +903,7 @@ impl EditableCheck {
     ///   text control (or Win32 reports a live caret), so we never send Ctrl+A
     ///   outside an active text field.
     pub fn wait_detailed(self) -> (bool, bool) {
-        let left = Duration::from_millis(700).saturating_sub(self.started.elapsed());
+        let left = Duration::from_millis(900).saturating_sub(self.started.elapsed());
         match self.rx.recv_timeout(left) {
             Ok(Some(editable)) => (editable, editable),
             Ok(None) | Err(_) => (true, caret_rect(self.target).is_some()),
@@ -912,16 +924,45 @@ fn variant_bool(v: &windows::Win32::System::Variant::VARIANT) -> Option<bool> {
 }
 
 #[cfg(windows)]
+unsafe fn uia_is_non_text_control(kind: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId,
+        UIA_TabItemControlTypeId, UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId,
+    };
+    kind == UIA_ButtonControlTypeId
+        || kind == UIA_CheckBoxControlTypeId
+        || kind == UIA_HyperlinkControlTypeId
+        || kind == UIA_ImageControlTypeId
+        || kind == UIA_ListItemControlTypeId
+        || kind == UIA_MenuItemControlTypeId
+        || kind == UIA_RadioButtonControlTypeId
+        || kind == UIA_ScrollBarControlTypeId
+        || kind == UIA_SliderControlTypeId
+        || kind == UIA_TabItemControlTypeId
+        || kind == UIA_ToolBarControlTypeId
+        || kind == UIA_TreeItemControlTypeId
+}
+
+#[cfg(windows)]
 unsafe fn uia_element_editable(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
 ) -> Option<bool> {
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_DocumentControlTypeId,
-        UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId, UIA_IsTextEditPatternAvailablePropertyId,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
         UIA_TextPatternId, UIA_ValuePatternId,
     };
 
+    if el.CurrentIsEnabled().ok().is_some_and(|e| !e.as_bool()) {
+        return Some(false);
+    }
+
     let kind = el.CurrentControlType().ok();
+    if kind.is_some_and(|k| uia_is_non_text_control(k)) {
+        return Some(false);
+    }
 
     // 1. Check TextPattern's selection IsReadOnly attribute first: this is the
     //    most accurate signal across browsers, rich editors, Word, Win11 Notepad,
@@ -938,32 +979,66 @@ unsafe fn uia_element_editable(
                 }
             }
         }
+        // On a Document control with no active editable selection (e.g. a
+        // browser tab where nothing is selected), check DocumentRange so
+        // read-only web pages and PDFs are definitively recognized as read-only
+        // instead of falling through to auto-select-all.
+        if kind == Some(UIA_DocumentControlTypeId) {
+            if let Ok(doc) = tp.DocumentRange() {
+                if let Ok(val) = doc.GetAttributeValue(UIA_IsReadOnlyAttributeId) {
+                    if variant_bool(&val) == Some(true) {
+                        return Some(false);
+                    }
+                }
+            }
+            return None;
+        }
     }
 
-    // 2. ValuePattern reports IsReadOnly for standard inputs/textareas/Win32 edits.
-    //    Skip Document controls because browsers expose the page URL as a
-    //    read-only ValuePattern even inside canvas editors like Google Docs.
-    if kind != Some(UIA_DocumentControlTypeId) {
+    // 2. Edit and editable ComboBox controls: check ValuePattern's IsReadOnly
+    //    (skip other controls like sliders/scrollbars and browser Documents,
+    //    where ValuePattern exposes the read-only page URL).
+    if kind == Some(UIA_EditControlTypeId) || kind == Some(UIA_ComboBoxControlTypeId) {
         if let Ok(value) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
             if let Ok(ro) = value.CurrentIsReadOnly() {
                 return Some(!ro.as_bool());
             }
         }
-    }
-
-    // 3. Edit controls are inherently editable text inputs.
-    if kind == Some(UIA_EditControlTypeId) {
-        return Some(true);
-    }
-
-    // 4. TextEditPattern is exposed by editable text hosts (contenteditable,
-    //    RichEdit, WinUI text controls).
-    if let Ok(val) = el.GetCurrentPropertyValue(UIA_IsTextEditPatternAvailablePropertyId) {
-        if variant_bool(&val) == Some(true) {
+        if kind == Some(UIA_EditControlTypeId) {
             return Some(true);
         }
     }
 
+    // Note: Do NOT check UIA_IsTextEditPatternAvailablePropertyId as a fallback:
+    // Chromium exposes TextEditPattern on read-only web-page Document controls,
+    // which would falsely classify an entire browser tab as an active input field.
+    None
+}
+
+#[cfg(windows)]
+unsafe fn uia_query_focused_editable(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+) -> Option<bool> {
+    use windows::Win32::UI::Accessibility::UIA_WindowControlTypeId;
+    let mut cur = uia.GetFocusedElement().ok()?;
+    if let Some(editable) = uia_element_editable(&cur) {
+        return Some(editable);
+    }
+    // Focus can land on a child text/paragraph node inside an editable
+    // contenteditable container or inside a read-only document; walk up
+    // a few ancestors to find the enclosing text host.
+    if let Ok(walker) = uia.ControlViewWalker() {
+        for _ in 0..4 {
+            let Ok(parent) = walker.GetParentElement(&cur) else { break };
+            if parent.CurrentControlType().ok() == Some(UIA_WindowControlTypeId) {
+                break;
+            }
+            if let Some(editable) = uia_element_editable(&parent) {
+                return Some(editable);
+            }
+            cur = parent;
+        }
+    }
     None
 }
 
@@ -972,33 +1047,20 @@ fn uia_focus_editable() -> Option<bool> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, UIA_WindowControlTypeId,
-    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = (|| -> windows::core::Result<Option<bool>> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let mut cur = uia.GetFocusedElement()?;
-            if let Some(editable) = uia_element_editable(&cur) {
+            if let Some(editable) = uia_query_focused_editable(&uia) {
                 return Ok(Some(editable));
             }
-            // Focus can land on a child text/paragraph node inside an editable
-            // contenteditable container or inside a read-only document; walk up
-            // a few ancestors to find the enclosing text host.
-            if let Ok(walker) = uia.ControlViewWalker() {
-                for _ in 0..4 {
-                    let Ok(parent) = walker.GetParentElement(&cur) else { break };
-                    if parent.CurrentControlType().ok() == Some(UIA_WindowControlTypeId) {
-                        break;
-                    }
-                    if let Some(editable) = uia_element_editable(&parent) {
-                        return Ok(Some(editable));
-                    }
-                    cur = parent;
-                }
-            }
-            Ok(None)
+            // Browsers and Electron apps initialize their UIA accessibility
+            // tree lazily on the very first query; retry once after a brief
+            // pause (runs in parallel with capture_selection, so zero extra
+            // latency when nothing is selected).
+            sleep(Duration::from_millis(120));
+            Ok(uia_query_focused_editable(&uia))
         })();
         if initialized {
             CoUninitialize();

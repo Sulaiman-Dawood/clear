@@ -10,43 +10,100 @@ function tokenize(text: string): string[] {
 export function diffWords(before: string, after: string): Op[] | null {
   const a = tokenize(before);
   const b = tokenize(after);
-  const n = a.length;
-  const m = b.length;
-  if (n * m > 4_000_000) return null; // too large to diff quickly
+  const lenA = a.length;
+  const lenB = b.length;
 
-  // lengths[i][j] = LCS length of a[i:] and b[j:]
-  const width = m + 1;
-  const lengths = new Uint32Array((n + 1) * width);
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      lengths[i * width + j] =
-        a[i] === b[j]
-          ? lengths[(i + 1) * width + j + 1] + 1
-          : Math.max(lengths[(i + 1) * width + j], lengths[i * width + j + 1]);
-    }
+  // Trim matching prefix and suffix tokens first; for Fix/Format most text is unchanged.
+  let start = 0;
+  while (start < lenA && start < lenB && a[start] === b[start]) start++;
+  let endA = lenA;
+  let endB = lenB;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
   }
 
   const ops: Op[] = [];
   const push = (type: Op["type"], text: string) => {
+    if (!text) return;
     const last = ops[ops.length - 1];
     if (last && last.type === type) last.text += text;
     else ops.push({ type, text });
   };
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      push("same", a[i]);
-      i++;
-      j++;
-    } else if (lengths[(i + 1) * width + j] >= lengths[i * width + j + 1]) {
-      push("del", a[i++]);
-    } else {
-      push("add", b[j++]);
+
+  if (start > 0) push("same", a.slice(0, start).join(""));
+
+  const n = endA - start;
+  const m = endB - start;
+  if (n === 0 && m > 0) {
+    push("add", b.slice(start, endB).join(""));
+  } else if (m === 0 && n > 0) {
+    push("del", a.slice(start, endA).join(""));
+  } else if (n > 0 && m > 0) {
+    // Myers O((N + M) * D) diff over the changed middle slice.
+    const maxD = Math.min(n + m, 1500);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace: Int32Array[] = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d++) {
+      trace.push(v.slice(offset - d, offset + d + 1));
+      for (let k = -d; k <= d; k += 2) {
+        let x =
+          k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])
+            ? v[offset + k + 1]
+            : v[offset + k - 1] + 1;
+        let y = x - k;
+        while (x < n && y < m && a[start + x] === b[start + y]) {
+          x++;
+          y++;
+        }
+        v[offset + k] = x;
+        if (x === n && y === m) {
+          foundD = d;
+          break;
+        }
+      }
+      if (foundD >= 0) break;
+    }
+
+    if (foundD < 0) return null; // too many edits to diff quickly
+
+    const midOps: Op[] = [];
+    let x = n;
+    let y = m;
+    for (let d = foundD; d > 0; d--) {
+      const prevV = trace[d];
+      const k = x - y;
+      const prevK =
+        k === -d || (k !== d && prevV[d + k - 1] < prevV[d + k + 1]) ? k + 1 : k - 1;
+      const prevX = prevV[d + prevK];
+      const prevY = prevX - prevK;
+      while (x > prevX && y > prevY) {
+        midOps.push({ type: "same", text: a[start + x - 1] });
+        x--;
+        y--;
+      }
+      if (x === prevX) {
+        midOps.push({ type: "add", text: b[start + prevY] });
+      } else {
+        midOps.push({ type: "del", text: a[start + prevX] });
+      }
+      x = prevX;
+      y = prevY;
+    }
+    while (x > 0 && y > 0) {
+      midOps.push({ type: "same", text: a[start + x - 1] });
+      x--;
+      y--;
+    }
+    for (let idx = midOps.length - 1; idx >= 0; idx--) {
+      push(midOps[idx].type, midOps[idx].text);
     }
   }
-  while (i < n) push("del", a[i++]);
-  while (j < m) push("add", b[j++]);
+
+  if (endA < lenA) push("same", a.slice(endA).join(""));
   return ops;
 }
 

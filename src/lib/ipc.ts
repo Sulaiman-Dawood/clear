@@ -99,6 +99,7 @@ export interface AppInfo {
   version: string;
   configDir: string;
   keychainService: string;
+  initialSection?: string | null;
 }
 
 export interface HotkeyUpdate {

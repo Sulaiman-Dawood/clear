@@ -4,6 +4,7 @@
 //! The selection is read the same way a user would: copy it, read the
 //! clipboard, then put the user's clipboard back the way it was.
 
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -20,9 +21,27 @@ pub fn snapshot_clipboard() -> SavedClipboard {
     SavedClipboard { formats: clip::read_all() }
 }
 
-#[cfg(windows)]
-pub fn restore_clipboard(saved: SavedClipboard) {
-    clip::write_all(&saved.formats);
+/// A deferred clipboard restore returned by `paste_into`. Wait briefly for the
+/// target app to read the pasted text, then call `restore_if_unchanged()`.
+pub struct PendingRestore {
+    saved: SavedClipboard,
+    expected_seq: u32,
+}
+
+impl PendingRestore {
+    pub fn restore_if_unchanged(self) {
+        #[cfg(windows)]
+        {
+            if imp::clipboard_seq() == self.expected_seq {
+                clip::write_all(&self.saved.formats);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.expected_seq;
+            restore_clipboard(self.saved);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -63,8 +82,14 @@ mod clip {
     /// Formats backed by GDI handles rather than memory; Windows recreates
     /// them from the memory formats (e.g. a bitmap from CF_DIB).
     const HANDLE_FORMATS: &[u32] = &[2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E];
+    const CF_UNICODETEXT: u32 = 13;
     /// Don't hold more than this in memory (e.g. a huge copied image).
     const MAX_TOTAL: usize = 64 * 1024 * 1024;
+
+    fn no_history_format() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        *FMT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) })
+    }
 
     fn open() -> bool {
         for _ in 0..20 {
@@ -117,10 +142,56 @@ mod clip {
             }
             if !formats.is_empty() {
                 // Restoring isn't a new copy: keep it out of Win+V history.
-                let no_history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-                put(no_history, &0u32.to_le_bytes());
+                put(no_history_format(), &0u32.to_le_bytes());
             }
             let _ = CloseClipboard();
+        }
+    }
+
+    pub fn get_text() -> Option<String> {
+        if !open() {
+            return None;
+        }
+        let mut out = None;
+        unsafe {
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+                let mem = HGLOBAL(handle.0);
+                let size = GlobalSize(mem);
+                let ptr = GlobalLock(mem) as *const u16;
+                if !ptr.is_null() {
+                    if size >= 2 {
+                        let units = std::slice::from_raw_parts(ptr, size / 2);
+                        let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                        out = Some(String::from_utf16_lossy(&units[..len]));
+                    }
+                    let _ = GlobalUnlock(mem);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        out
+    }
+
+    pub fn set_text(text: &str, exclude_from_history: bool) -> Result<(), String> {
+        if !open() {
+            return Err("Couldn't open the clipboard.".into());
+        }
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
+        };
+        unsafe {
+            let _ = EmptyClipboard();
+            let ok = put(CF_UNICODETEXT, bytes);
+            if ok && exclude_from_history {
+                put(no_history_format(), &0u32.to_le_bytes());
+            }
+            let _ = CloseClipboard();
+            if ok {
+                Ok(())
+            } else {
+                Err("Couldn't write to the clipboard.".into())
+            }
         }
     }
 
@@ -153,36 +224,30 @@ mod clip {
         }
     }
 
-    unsafe fn put(format: u32, bytes: &[u8]) {
-        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return };
+    unsafe fn put(format: u32, bytes: &[u8]) -> bool {
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
         let ptr = GlobalLock(mem) as *mut u8;
         if ptr.is_null() {
-            return;
+            return false;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         let _ = GlobalUnlock(mem);
         // On success the clipboard owns the memory.
-        let _ = SetClipboardData(format, Some(HANDLE(mem.0)));
-    }
-}
-
-/// Put text on the clipboard without adding it to Windows clipboard history.
-fn set_text_private(cb: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::Error> {
-    #[cfg(windows)]
-    {
-        use arboard::SetExtWindows;
-        cb.set().exclude_from_history().text(text.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        cb.set_text(text.to_string())
+        SetClipboardData(format, Some(HANDLE(mem.0))).is_ok()
     }
 }
 
 /// Set the clipboard for the user to keep (the Copy button).
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_text(normalize_newlines(text)).map_err(|e| e.to_string())
+    #[cfg(windows)]
+    {
+        clip::set_text(&normalize_newlines(text), false)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(normalize_newlines(text)).map_err(|e| e.to_string())
+    }
 }
 
 /// Windows controls expect CRLF line endings on the clipboard.
@@ -386,29 +451,30 @@ mod imp {
         }
     }
 
-    fn clipboard_seq() -> u32 {
+    pub(super) fn clipboard_seq() -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    /// Copy the selection in the given window and return it.
-    /// The user's clipboard is restored afterwards.
+    /// Copy the selection in the given window and return it, reusing a
+    /// pre-captured clipboard snapshot. Restores the clipboard only if it changed.
     /// Returns `None` when nothing is selected.
-    pub fn capture_selection(target: isize) -> Option<String> {
-        capture_selection_with_timeout(target, Duration::from_millis(350))
+    pub fn capture_selection_with(target: isize, saved: &SavedClipboard) -> Option<String> {
+        capture_selection_with_timeout(target, Duration::from_millis(350), saved)
     }
 
     /// Re-copy the selection to verify the user didn't move away; allows a
     /// slightly longer timeout since text is expected to be selected.
     pub fn verify_selection(target: isize) -> Option<String> {
-        capture_selection_with_timeout(target, Duration::from_millis(550))
+        let saved = snapshot_clipboard();
+        capture_selection_with_timeout(target, Duration::from_millis(550), &saved)
     }
 
     /// Select all text in the active editable input field (Ctrl+A) and copy it
-    /// (Ctrl+C), restoring the user's clipboard afterwards. Leaves all text in
-    /// the field selected so an in-place or Replace paste overwrites it cleanly.
-    /// Returns `None` when the field is empty.
-    pub fn capture_all_in_field(_target: isize) -> Option<String> {
-        let saved = snapshot_clipboard();
+    /// (Ctrl+C), restoring the user's clipboard afterwards. Reuses the snapshot
+    /// from an earlier `capture_selection_with` attempt so large clipboards are
+    /// never copied twice. Leaves all text in the field selected so an in-place
+    /// or Replace paste overwrites it cleanly. Returns `None` when empty.
+    pub fn capture_all_in_field_with(saved: &SavedClipboard) -> Option<String> {
         let before = clipboard_seq();
         wait_for_modifiers_released(Duration::from_millis(150));
         send_ctrl_combo(VK_A);
@@ -439,23 +505,25 @@ mod imp {
 
         let mut text = None;
         if changed {
-            sleep(Duration::from_millis(15));
-            for _ in 0..10 {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(t) = cb.get_text() {
-                        text = Some(t);
-                        break;
-                    }
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    sleep(Duration::from_millis(12));
                 }
-                sleep(Duration::from_millis(15));
+                if let Some(t) = clip::get_text() {
+                    text = Some(t);
+                    break;
+                }
             }
-            restore_clipboard(saved);
+            clip::write_all(&saved.formats);
         }
         text.filter(|t| !t.trim().is_empty())
     }
 
-    fn capture_selection_with_timeout(target: isize, timeout: Duration) -> Option<String> {
-        let saved = snapshot_clipboard();
+    fn capture_selection_with_timeout(
+        target: isize,
+        timeout: Duration,
+        saved: &SavedClipboard,
+    ) -> Option<String> {
         let before = clipboard_seq();
         // Wait up to 400 ms for the user to let go of the shortcut keys
         // (returns immediately once released, typically in ~60-150 ms).
@@ -477,18 +545,16 @@ mod imp {
 
         let mut text = None;
         if changed {
-            // Give the source app a moment to finish writing all formats.
-            sleep(Duration::from_millis(15));
-            for _ in 0..10 {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(t) = cb.get_text() {
-                        text = Some(t);
-                        break;
-                    }
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    sleep(Duration::from_millis(12));
                 }
-                sleep(Duration::from_millis(15));
+                if let Some(t) = clip::get_text() {
+                    text = Some(t);
+                    break;
+                }
             }
-            restore_clipboard(saved);
+            clip::write_all(&saved.formats);
         }
         text.filter(|t| !t.trim().is_empty())
     }
@@ -558,23 +624,20 @@ mod imp {
         }
     }
 
-    /// Paste text into the given window, then restore the user's clipboard.
-    pub fn paste_into(target: isize, text: &str) -> Result<(), String> {
+    /// Paste text into the given window and return a `PendingRestore` so the
+    /// caller can restore the user's clipboard asynchronously after the target
+    /// app finishes reading it.
+    pub fn paste_into(target: isize, text: &str) -> Result<PendingRestore, String> {
         let saved = snapshot_clipboard();
         if !focus_window(target) {
             return Err("Couldn't return to the original window to paste. The result is still in Clear.".into());
         }
-        {
-            let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-            set_text_private(&mut cb, &normalize_newlines(text)).map_err(|e| e.to_string())?;
-        }
+        clip::set_text(&normalize_newlines(text), true)?;
+        let expected_seq = clipboard_seq();
         wait_for_modifiers_released(Duration::from_millis(800));
         sleep(Duration::from_millis(40));
         send_ctrl_combo(VK_V);
-        // Apps read the clipboard asynchronously; wait before restoring it.
-        sleep(Duration::from_millis(350));
-        restore_clipboard(saved);
-        Ok(())
+        Ok(PendingRestore { saved, expected_seq })
     }
 
     /// Screen rectangle (left, top, right, bottom) of the text caret in the
@@ -632,30 +695,65 @@ mod imp {
         }
     }
 
-    /// DPI scale factor of the monitor containing a point (e.g. 1.0, 1.25, 1.5).
-    pub fn monitor_scale_at(x: i32, y: i32) -> Option<f64> {
-        unsafe {
-            let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+    type FnGetDpiForMonitor = unsafe extern "system" fn(
+        hmonitor: *mut core::ffi::c_void,
+        dpi_type: i32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> i32;
+
+    fn get_dpi_for_monitor_fn() -> Option<FnGetDpiForMonitor> {
+        static FN: OnceLock<Option<FnGetDpiForMonitor>> = OnceLock::new();
+        *FN.get_or_init(|| unsafe {
             extern "system" {
                 fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
                 fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const core::ffi::c_void;
             }
-            let dll: Vec<u16> = "shcore.dll\0".encode_utf16().collect();
-            let shcore = LoadLibraryW(dll.as_ptr());
+            let shcore = LoadLibraryW(windows::core::w!("shcore.dll").as_ptr());
             if shcore == 0 {
                 return None;
             }
             let proc = GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr());
             if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const core::ffi::c_void, FnGetDpiForMonitor>(proc))
+            }
+        })
+    }
+
+    type FnDwmSetWindowAttribute = unsafe extern "system" fn(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const core::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+
+    fn dwm_set_window_attribute_fn() -> Option<FnDwmSetWindowAttribute> {
+        static FN: OnceLock<Option<FnDwmSetWindowAttribute>> = OnceLock::new();
+        *FN.get_or_init(|| unsafe {
+            extern "system" {
+                fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
+                fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const core::ffi::c_void;
+            }
+            let dwm = LoadLibraryW(windows::core::w!("dwmapi.dll").as_ptr());
+            if dwm == 0 {
                 return None;
             }
-            type FnGetDpiForMonitor = unsafe extern "system" fn(
-                hmonitor: *mut core::ffi::c_void,
-                dpi_type: i32,
-                dpi_x: *mut u32,
-                dpi_y: *mut u32,
-            ) -> i32;
-            let get_dpi: FnGetDpiForMonitor = std::mem::transmute(proc);
+            let proc = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const core::ffi::c_void, FnDwmSetWindowAttribute>(proc))
+            }
+        })
+    }
+
+    /// DPI scale factor of the monitor containing a point (e.g. 1.0, 1.25, 1.5).
+    pub fn monitor_scale_at(x: i32, y: i32) -> Option<f64> {
+        let get_dpi = get_dpi_for_monitor_fn()?;
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
             let mut dpi_x = 0u32;
             let mut dpi_y = 0u32;
             // MDT_EFFECTIVE_DPI = 0
@@ -779,31 +877,15 @@ mod imp {
             // Prevent Windows 11 from rounding or clipping the transparent HWND corners.
             // Do NOT set DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED here, as that
             // causes Windows to flash a classic non-client border frame.
-            extern "system" {
-                fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
-                fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const core::ffi::c_void;
-            }
-            let dll: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
-            let dwm = LoadLibraryW(dll.as_ptr());
-            if dwm != 0 {
-                let proc = GetProcAddress(dwm, b"DwmSetWindowAttribute\0".as_ptr());
-                if !proc.is_null() {
-                    type FnDwmSetWindowAttribute = unsafe extern "system" fn(
-                        hwnd: HWND,
-                        dw_attribute: u32,
-                        pv_attribute: *const core::ffi::c_void,
-                        cb_attribute: u32,
-                    ) -> i32;
-                    let set_attr: FnDwmSetWindowAttribute = std::mem::transmute(proc);
-                    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
-                    let corner: i32 = 1;
-                    let _ = set_attr(
-                        h,
-                        33,
-                        &corner as *const i32 as *const core::ffi::c_void,
-                        std::mem::size_of::<i32>() as u32,
-                    );
-                }
+            if let Some(set_attr) = dwm_set_window_attribute_fn() {
+                // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
+                let corner: i32 = 1;
+                let _ = set_attr(
+                    h,
+                    33,
+                    &corner as *const i32 as *const core::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
             }
 
             let _ = SetWindowPos(
@@ -886,24 +968,64 @@ pub struct EditableCheck {
     rx: std::sync::mpsc::Receiver<Option<bool>>,
 }
 
+/// Single reusable COM/UIA worker thread so hotkey presses never pay thread
+/// creation or `CoInitializeEx` / `CoCreateInstance(&CUIAutomation)` overhead.
+#[cfg(windows)]
+fn uia_worker() -> &'static std::sync::mpsc::Sender<std::sync::mpsc::Sender<Option<bool>>> {
+    static TX: OnceLock<std::sync::mpsc::Sender<std::sync::mpsc::Sender<Option<bool>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Option<bool>>>();
+        let _ = std::thread::Builder::new().name("clear-uia".into()).spawn(move || {
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            };
+            use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+            unsafe {
+                let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let mut uia: Option<IUIAutomation> =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                while let Ok(reply) = rx.recv() {
+                    if uia.is_none() {
+                        uia = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                    }
+                    let answer = uia.as_ref().and_then(|u| {
+                        if let Some(editable) = uia_query_focused_editable(u) {
+                            return Some(editable);
+                        }
+                        // Browsers and Electron apps initialize their UIA accessibility
+                        // tree lazily on the very first query; retry once briefly.
+                        sleep(Duration::from_millis(80));
+                        uia_query_focused_editable(u)
+                    });
+                    let _ = reply.send(answer);
+                }
+                drop(uia);
+                if initialized {
+                    CoUninitialize();
+                }
+            }
+        });
+        tx
+    })
+}
+
 #[cfg(windows)]
 impl EditableCheck {
     pub fn start(target: isize) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(uia_focus_editable());
-        });
+        let _ = uia_worker().send(tx);
         Self { target, started: Instant::now(), rx }
     }
 
-    /// Returns `(editable_for_paste, active_input)`.
+    /// Returns `(editable_for_paste, active_input)`, waiting at most `max_ms`
+    /// since `start()` was called so a sluggish UIA provider never stalls Clear.
     /// - `editable_for_paste`: defaults to `true` when UIA cannot tell, so
     ///   in-place pasting still works in custom/canvas editors when text is selected.
     /// - `active_input`: only `true` when UIA positively confirms an editable
     ///   text control (or Win32 reports a live caret), so we never send Ctrl+A
     ///   outside an active text field.
-    pub fn wait_detailed(self) -> (bool, bool) {
-        let left = Duration::from_millis(900).saturating_sub(self.started.elapsed());
+    pub fn wait_detailed(self, max_ms: u64) -> (bool, bool) {
+        let left = Duration::from_millis(max_ms).saturating_sub(self.started.elapsed());
         match self.rx.recv_timeout(left) {
             Ok(Some(editable)) => (editable, editable),
             Ok(None) | Err(_) => (true, caret_rect(self.target).is_some()),
@@ -1042,47 +1164,21 @@ unsafe fn uia_query_focused_editable(
     None
 }
 
-#[cfg(windows)]
-fn uia_focus_editable() -> Option<bool> {
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-    unsafe {
-        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let result = (|| -> windows::core::Result<Option<bool>> {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            if let Some(editable) = uia_query_focused_editable(&uia) {
-                return Ok(Some(editable));
-            }
-            // Browsers and Electron apps initialize their UIA accessibility
-            // tree lazily on the very first query; retry once after a brief
-            // pause (runs in parallel with capture_selection, so zero extra
-            // latency when nothing is selected).
-            sleep(Duration::from_millis(120));
-            Ok(uia_query_focused_editable(&uia))
-        })();
-        if initialized {
-            CoUninitialize();
-        }
-        result.ok().flatten()
-    }
-}
-
 // Stubs so the crate still compiles on other platforms; Clear targets Windows first.
 #[cfg(not(windows))]
 mod imp_other {
+    use super::{PendingRestore, SavedClipboard};
     pub fn foreground_window() -> isize { 0 }
     pub fn is_own_window(_: isize) -> bool { false }
     pub fn window_exe(_: isize) -> Option<String> { None }
     pub fn is_terminal_window(_: isize) -> bool { false }
     pub fn last_input_tick() -> u32 { 0 }
     pub fn mask_menu_key() {}
-    pub fn capture_selection(_: isize) -> Option<String> { None }
+    pub fn capture_selection_with(_: isize, _: &SavedClipboard) -> Option<String> { None }
     pub fn verify_selection(_: isize) -> Option<String> { None }
-    pub fn capture_all_in_field(_: isize) -> Option<String> { None }
+    pub fn capture_all_in_field_with(_: &SavedClipboard) -> Option<String> { None }
     pub fn focus_window(_: isize) -> bool { false }
-    pub fn paste_into(_: isize, _: &str) -> Result<(), String> {
+    pub fn paste_into(_: isize, _: &str) -> Result<PendingRestore, String> {
         Err("Pasting into other apps is only supported on Windows for now.".into())
     }
     pub fn caret_rect(_: isize) -> Option<(i32, i32, i32, i32)> { None }
@@ -1097,7 +1193,7 @@ mod imp_other {
     pub struct EditableCheck;
     impl EditableCheck {
         pub fn start(_: isize) -> Self { EditableCheck }
-        pub fn wait_detailed(self) -> (bool, bool) { (true, false) }
+        pub fn wait_detailed(self, _: u64) -> (bool, bool) { (true, false) }
     }
     pub fn show_no_activate(_: isize) {}
 }

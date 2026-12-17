@@ -1,6 +1,6 @@
 // The Settings window.
 import "./lib/boot";
-import "@fontsource-variable/geist";
+import "./styles/font.css";
 import "./styles/settings.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -976,8 +976,10 @@ let pendingSection: Section | null = null;
 async function init() {
   info = await api.getAppInfo();
   updateStatus = await api.getUpdateStatus().catch(() => updateStatus);
-  if (pendingSection) section = pendingSection;
+  const initial = pendingSection ?? (info.initialSection && SECTIONS.some((s) => s.id === info.initialSection) ? (info.initialSection as Section) : null);
+  if (initial) section = initial;
   else if (needsSetup()) section = "provider";
+  if (section === "history") void refreshHistory();
   render();
 }
 

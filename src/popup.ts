@@ -1,6 +1,6 @@
 // The popup: action menu, streaming result, and the small progress toast.
 import "./lib/boot";
-import "@fontsource-variable/geist";
+import "./styles/font.css";
 import "./styles/popup.css";
 import { listen } from "@tauri-apps/api/event";
 import { api, errorMessage, type GenEvent, type Kind, type OpenPayload, type ToastPayload } from "./lib/ipc";
@@ -28,6 +28,7 @@ interface Generation {
   request: { action: string; instruction?: string; language?: string };
   /** Shown above the result, e.g. why it wasn't pasted. */
   note?: string;
+  diffCache?: { before: string; after: string; result: { html: string; changes: number } | null };
 }
 
 let view: View = "menu";
@@ -44,21 +45,12 @@ function measure(): { w: number; h: number } {
   return { w: Math.ceil(r.width) + 24, h: Math.ceil(r.height) + 24 };
 }
 
-function waitForPaint(): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = window.setTimeout(resolve, 35);
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        window.clearTimeout(timer);
-        resolve();
-      });
-    });
-  });
-}
-
 async function present(id: number, focus: boolean, placement: "menu" | "toast" = "menu") {
-  lastSize = measure();
-  await waitForPaint();
+  // Wait for the Latin webfont only on the very first render; after that it is cached
+  // and measure() synchronously computes final layout without a hidden-window rAF stall.
+  if (document.fonts && document.fonts.status !== "loaded") {
+    await Promise.race([document.fonts.ready, new Promise((r) => window.setTimeout(r, 40))]);
+  }
   if (!root.firstElementChild) return;
   const size = measure();
   lastSize = size;
@@ -201,10 +193,21 @@ function renderMenu() {
   focusDefault();
 }
 
-function renderLangs(filter = "") {
-  const c = ctx!;
+function langListHtml(filter: string): string {
   const q = filter.trim().toLowerCase();
   const list = LANGUAGES.filter((l) => !q || l.name.toLowerCase().includes(q) || l.code.toLowerCase() === q);
+  return list.length
+    ? list
+        .map(
+          (l) =>
+            `<button class="lang-item" data-lang="${esc(l.name)}"><span>${esc(l.name)}</span><span class="code">${esc(l.code)}</span></button>`,
+        )
+        .join("")
+    : `<div class="muted lang-empty">No match. Press Enter to translate to “${esc(filter)}”.</div>`;
+}
+
+function renderLangs(filter = "") {
+  const c = ctx!;
   root.innerHTML = `
     <div class="card${enterClass()}">
       ${header(selectionBadge(c))}
@@ -213,18 +216,7 @@ function renderLangs(filter = "") {
           <input id="lang-filter" class="input" data-autofocus placeholder="Translate to…" autocomplete="off" spellcheck="false" value="${esc(filter)}" />
           <div class="hints"><span class="kbd">esc</span></div>
         </div>
-        <div class="lang-list">
-          ${
-            list.length
-              ? list
-                  .map(
-                    (l) =>
-                      `<button class="lang-item" data-lang="${esc(l.name)}"><span>${esc(l.name)}</span><span class="code">${esc(l.code)}</span></button>`,
-                  )
-                  .join("")
-              : `<div class="muted lang-empty">No match. Press Enter to translate to “${esc(filter)}”.</div>`
-          }
-        </div>
+        <div class="lang-list">${langListHtml(filter)}</div>
       </div>
     </div>`;
   const input = root.querySelector<HTMLInputElement>("#lang-filter")!;
@@ -234,13 +226,62 @@ function renderLangs(filter = "") {
 
 // ---------- generation ----------
 
+let streamEl: HTMLElement | null = null;
+let streamTextNode: Text | null = null;
+let pendingDelta = "";
+let deltaFrame = 0;
+
+function resetStreamBatch() {
+  if (deltaFrame) {
+    cancelAnimationFrame(deltaFrame);
+    deltaFrame = 0;
+  }
+  pendingDelta = "";
+  streamEl = null;
+  streamTextNode = null;
+}
+
+function flushDelta() {
+  deltaFrame = 0;
+  if (!pendingDelta || !gen || view !== "result") {
+    pendingDelta = "";
+    return;
+  }
+  const chunk = pendingDelta;
+  pendingDelta = "";
+  if (!streamEl || !streamEl.isConnected) {
+    streamEl = root.querySelector<HTMLElement>("#stream");
+    streamTextNode = null;
+  }
+  if (!streamEl) {
+    renderResult();
+    return;
+  }
+  if (streamEl.classList.contains("skeleton")) {
+    // First words replace the loading skeleton; sync grip side once direction is known.
+    streamEl.classList.remove("skeleton");
+    streamEl.textContent = "";
+    streamTextNode = document.createTextNode(chunk);
+    streamEl.appendChild(streamTextNode);
+    syncGripSide();
+  } else if (streamTextNode && streamTextNode.parentNode === streamEl) {
+    streamTextNode.appendData(chunk);
+  } else {
+    streamEl.textContent = gen.text;
+    streamTextNode = streamEl.firstChild instanceof Text ? streamEl.firstChild : null;
+  }
+  streamEl.scrollTop = streamEl.scrollHeight;
+}
+
 async function run(action: string, instruction?: string, language?: string) {
   if (!ctx) return;
+  resetStreamBatch();
   const known = ctx.actions.find((a) => a.id === action);
+  const initialKind = known?.kind ?? "transform";
   gen = {
     id: 0,
-    label: action === "custom" ? "Custom" : "",
-    kind: known?.kind ?? "transform",
+    label: action === "custom" ? "Custom" : (known?.label ?? ""),
+    kind: initialKind,
     text: "",
     status: "streaming",
     error: "",
@@ -254,13 +295,18 @@ async function run(action: string, instruction?: string, language?: string) {
     if (!gen) return;
     gen.id = started.id;
     gen.label = started.label;
-    if (gen.kind !== started.kind) {
+    const kindChanged = gen.kind !== started.kind;
+    if (kindChanged) {
       gen.kind = started.kind;
       gen.tab = started.diffFirst && ctx.hasSelection ? "changes" : "result";
+      renderResult();
+    } else {
+      const badge = root.querySelector<HTMLElement>(".head .badge-solid");
+      if (badge) badge.textContent = started.label || "…";
     }
-    renderResult();
   } catch (e) {
     if (!gen) return;
+    resetStreamBatch();
     gen.status = "error";
     gen.error = errorMessage(e);
     renderResult();
@@ -273,21 +319,16 @@ function onGen(ev: GenEvent) {
   gen.id = ev.id;
   if (ev.kind === "delta") {
     gen.text += ev.text;
-    const out = root.querySelector<HTMLElement>("#stream");
-    if (out) {
-      // The first words replace the loading skeleton.
-      out.classList.remove("skeleton");
-      out.textContent = gen.text;
-      out.scrollTop = out.scrollHeight;
-      syncGripSide();
-    } else {
-      renderResult();
-    }
+    pendingDelta += ev.text;
+    if (!deltaFrame) deltaFrame = requestAnimationFrame(flushDelta);
   } else if (ev.kind === "done") {
+    resetStreamBatch();
     gen.text = ev.text;
     gen.status = "done";
+    gen.diffCache = undefined;
     renderResult();
   } else {
+    resetStreamBatch();
     gen.status = "error";
     gen.error = ev.text;
     renderResult();
@@ -337,7 +378,11 @@ function renderResult() {
            </div>`;
       metaText = "Writing…";
     } else if (g.tab === "changes" && canDiff) {
-      const d = renderDiff(c.text, g.text);
+      let d = g.diffCache && g.diffCache.before === c.text && g.diffCache.after === g.text ? g.diffCache.result : undefined;
+      if (d === undefined) {
+        d = renderDiff(c.text, g.text);
+        g.diffCache = { before: c.text, after: g.text, result: d };
+      }
       inner = d ? `<div class="result" dir="auto">${d.html}</div>` : textarea;
       metaText = !d ? wordCount(g.text) : d.changes === 0 ? "No changes needed." : `${d.changes} ${d.changes === 1 ? "change" : "changes"}`;
     } else {
@@ -349,7 +394,7 @@ function renderResult() {
     const content = `
       <div class="result-wrap" id="result-wrap">
         ${inner}
-        <button class="grip" data-grip title="Drag to resize · double-click to reset" aria-label="Resize output">${icon("grip")}</button>
+        <button class="grip" data-grip title="Drag to resize · double-click to expand or reset" aria-label="Resize output">${icon("grip")}</button>
       </div>
       ${meta}`;
 
@@ -388,9 +433,12 @@ function renderResult() {
       <div class="body">${body}</div>
     </div>`;
 
+  streamEl = null;
+  streamTextNode = null;
   const out = root.querySelector<HTMLTextAreaElement>("#out");
   out?.addEventListener("input", () => {
     g.text = out.value;
+    g.diffCache = undefined;
     syncGripSide();
   });
   setResultHeight(resultHeight);
@@ -491,7 +539,13 @@ root.addEventListener("pointerdown", (e) => {
 });
 
 root.addEventListener("dblclick", (e) => {
-  if ((e.target as HTMLElement).closest("[data-grip]")) setResultHeight(DEFAULT_RESULT_HEIGHT);
+  if (!(e.target as HTMLElement).closest("[data-grip]")) return;
+  const out = root.querySelector<HTMLElement>("#result-wrap .result");
+  if (out && out.scrollHeight > out.clientHeight + 1 && resultHeight < MAX_RESULT_HEIGHT) {
+    setResultHeight(Math.ceil(out.scrollHeight));
+  } else {
+    setResultHeight(DEFAULT_RESULT_HEIGHT);
+  }
 });
 
 async function apply(mode: "replace" | "copy") {
@@ -508,6 +562,7 @@ async function apply(mode: "replace" | "copy") {
 }
 
 function close() {
+  resetStreamBatch();
   gen = null;
   void api.popupHide();
 }
@@ -550,6 +605,7 @@ root.addEventListener("click", (e) => {
     return renderLangs();
   }
   if (el.hasAttribute("data-back")) {
+    resetStreamBatch();
     void api.cancelGeneration();
     gen = null;
     view = "menu";
@@ -576,7 +632,11 @@ root.addEventListener("mousedown", (e) => {
 
 root.addEventListener("input", (e) => {
   const t = e.target as HTMLInputElement;
-  if (t.id === "lang-filter") renderLangs(t.value);
+  if (t.id === "lang-filter") {
+    const list = root.querySelector<HTMLElement>(".lang-list");
+    if (list) list.innerHTML = langListHtml(t.value);
+    else renderLangs(t.value);
+  }
 });
 
 function moveFocus(delta: number) {
@@ -646,6 +706,8 @@ void listen<OpenPayload>("popup-open", (e) => openMenu(e.payload));
 void listen<ToastPayload>("toast", (e) => showToast(e.payload));
 void listen<GenEvent>("gen", (e) => onGen(e.payload));
 void listen("popup-clear", () => {
+  resetStreamBatch();
+  ctx = null;
   gen = null;
   lastToastState = null;
   lastSize = { w: 0, h: 0 };

@@ -6,8 +6,9 @@
 //!   Mistral, DeepSeek, Gemini, Ollama, LM Studio, and custom servers).
 
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -247,6 +248,54 @@ fn api_error(status: reqwest::StatusCode, body: &str) -> String {
     format!("{} {}{}", status.as_u16(), message.trim(), hint)
 }
 
+#[derive(Deserialize)]
+struct ErrorObj<'a> {
+    #[serde(default, borrow)]
+    message: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicDelta<'a> {
+    #[serde(default, rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    stop_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicEvent<'a> {
+    #[serde(default, rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    delta: Option<AnthropicDelta<'a>>,
+    #[serde(default, borrow)]
+    error: Option<ErrorObj<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice<'a> {
+    #[serde(default, borrow)]
+    delta: Option<OpenAiDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEvent<'a> {
+    #[serde(default, borrow)]
+    error: Option<ErrorObj<'a>>,
+    #[serde(default, borrow)]
+    choices: Vec<OpenAiChoice<'a>>,
+}
+
 /// Stream a completion, calling `on_delta` with each new piece of text.
 /// Returns the full text.
 pub async fn stream(
@@ -307,61 +356,72 @@ pub async fn stream(
     }
 
     let mut bytes = resp.bytes_stream();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut out = String::new();
     let mut stop_reason: Option<String> = None;
 
     'read: while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| net_error(e, &t.base_url))?;
         buf.extend_from_slice(&chunk);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\r', '\n']);
+        let mut consumed = 0usize;
+        while let Some(rel) = buf[consumed..].iter().position(|&b| b == b'\n') {
+            let line_bytes = &buf[consumed..consumed + rel];
+            consumed += rel + 1;
+            let line = String::from_utf8_lossy(line_bytes);
+            let line = line.trim_end_matches('\r');
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim_start();
             if data == "[DONE]" {
                 break 'read;
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
             match t.wire {
-                Wire::Anthropic => match v["type"].as_str().unwrap_or_default() {
-                    "content_block_delta" => {
-                        if v["delta"]["type"] == "text_delta" {
-                            if let Some(text) = v["delta"]["text"].as_str() {
+                Wire::Anthropic => {
+                    let Ok(ev) = serde_json::from_str::<AnthropicEvent>(data) else { continue };
+                    match ev.kind.as_ref() {
+                        "content_block_delta" => {
+                            if let Some(delta) = ev.delta {
+                                if delta.kind == "text_delta" {
+                                    if let Some(text) = delta.text {
+                                        out.push_str(&text);
+                                        on_delta(&text);
+                                    }
+                                }
+                            }
+                        }
+                        "message_delta" => {
+                            if let Some(r) = ev.delta.and_then(|d| d.stop_reason) {
+                                stop_reason = Some(r.into_owned());
+                            }
+                        }
+                        "message_stop" => break 'read,
+                        "error" => {
+                            let msg = ev.error.and_then(|e| e.message).unwrap_or(Cow::Borrowed("Unknown error"));
+                            return Err(format!("The provider reported an error: {msg}"));
+                        }
+                        _ => {}
+                    }
+                }
+                Wire::OpenAi => {
+                    let Ok(ev) = serde_json::from_str::<OpenAiEvent>(data) else { continue };
+                    if let Some(msg) = ev.error.and_then(|e| e.message) {
+                        return Err(format!("The provider reported an error: {msg}"));
+                    }
+                    if let Some(choice) = ev.choices.first() {
+                        if let Some(text) = choice.delta.as_ref().and_then(|d| d.content.as_deref()) {
+                            if !text.is_empty() {
                                 out.push_str(text);
                                 on_delta(text);
                             }
                         }
-                    }
-                    "message_delta" => {
-                        if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                        if let Some(r) = &choice.finish_reason {
                             stop_reason = Some(r.to_string());
                         }
                     }
-                    "message_stop" => break 'read,
-                    "error" => {
-                        let msg = v["error"]["message"].as_str().unwrap_or("Unknown error");
-                        return Err(format!("The provider reported an error: {msg}"));
-                    }
-                    _ => {}
-                },
-                Wire::OpenAi => {
-                    if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
-                        return Err(format!("The provider reported an error: {msg}"));
-                    }
-                    let choice = &v["choices"][0];
-                    if let Some(text) = choice["delta"]["content"].as_str() {
-                        if !text.is_empty() {
-                            out.push_str(text);
-                            on_delta(text);
-                        }
-                    }
-                    if let Some(r) = choice["finish_reason"].as_str() {
-                        stop_reason = Some(r.to_string());
-                    }
                 }
             }
+        }
+        if consumed > 0 {
+            buf.drain(..consumed);
         }
     }
 

@@ -32,10 +32,12 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub history_path: PathBuf,
     pub config_dir: PathBuf,
-    pub history: Mutex<Vec<HistoryEntry>>,
+    /// Loaded lazily on first history read/write so startup skips reading history.json.
+    pub history: Mutex<Option<Vec<HistoryEntry>>>,
     pub session: Mutex<Session>,
     pub popup: Mutex<PopupState>,
     pub last_open: Mutex<Option<OpenPayload>>,
+    pub pending_settings_section: Mutex<Option<String>>,
     pub generation: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pub hotkey_map: Mutex<HashMap<u32, String>>,
     pub hotkey_errors: Mutex<BTreeMap<String, String>>,
@@ -46,6 +48,7 @@ pub struct AppState {
     pub direct_running: AtomicBool,
     /// The user asked to cancel the running in-place shortcut.
     pub direct_cancel: AtomicBool,
+    pub direct_cancel_notify: tokio::sync::Notify,
     pub update: Mutex<updater::UpdateStatus>,
     counter: AtomicU64,
     pub http: reqwest::Client,
@@ -55,17 +58,25 @@ impl AppState {
     pub fn next_id(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::SeqCst) + 1
     }
+
+    pub fn ensure_history<'a>(&self, slot: &'a mut Option<Vec<HistoryEntry>>) -> &'a mut Vec<HistoryEntry> {
+        slot.get_or_insert_with(|| history::load(&self.history_path))
+    }
+}
+
+pub fn native_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    }
 }
 
 /// Switch both windows (pages and the Settings title bar) to a theme:
 /// "light", "dark", or "system" to follow Windows.
 pub fn apply_theme(app: &tauri::AppHandle, theme: &str) {
     use tauri::Emitter;
-    let native = match theme {
-        "light" => Some(tauri::Theme::Light),
-        "dark" => Some(tauri::Theme::Dark),
-        _ => None,
-    };
+    let native = native_theme(theme);
     // Only Settings has a native Windows title bar. Calling set_theme on the
     // frameless transparent popup invokes Tao's DefWindowProcW(WM_NCACTIVATE)
     // hack, which paints a classic light-blue title bar onto its GDI surface.
@@ -103,17 +114,17 @@ pub fn run() {
             let settings_path = config_dir.join("settings.json");
             let history_path = config_dir.join("history.json");
             let settings = Settings::load(&settings_path);
-            let history = history::load(&history_path);
 
             app.manage(AppState {
                 settings: Mutex::new(settings.clone()),
                 settings_path,
                 history_path,
                 config_dir,
-                history: Mutex::new(history),
+                history: Mutex::new(None),
                 session: Mutex::new(Session::default()),
                 popup: Mutex::new(PopupState::default()),
                 last_open: Mutex::new(None),
+                pending_settings_section: Mutex::new(None),
                 generation: Mutex::new(None),
                 hotkey_map: Mutex::new(HashMap::new()),
                 hotkey_errors: Mutex::new(BTreeMap::new()),
@@ -121,18 +132,18 @@ pub fn run() {
                 busy: AtomicBool::new(false),
                 direct_running: AtomicBool::new(false),
                 direct_cancel: AtomicBool::new(false),
+                direct_cancel_notify: tokio::sync::Notify::new(),
                 update: Mutex::new(updater::UpdateStatus::idle()),
                 counter: AtomicU64::new(0),
                 http: llm::http_client(),
             });
 
-            // Windows are created here, after the state exists, so the pages
-            // can never call a command before it's ready.
-            for window in app.config().app.windows.clone() {
+            // Only the popup is created eagerly so hotkey opens stay instant;
+            // Settings is built lazily on demand and destroyed on close to save
+            // an entire WebView2 renderer process while Clear sits in the tray.
+            if let Some(window) = app.config().app.windows.iter().find(|w| w.label == popup::LABEL).cloned() {
                 let built = tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?.build()?;
-                if window.label == popup::LABEL {
-                    winsys::configure_popup_window(popup::raw_hwnd(&built));
-                }
+                winsys::configure_popup_window(popup::raw_hwnd(&built));
             }
 
             hotkeys::register_all(app.handle());
@@ -183,13 +194,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                // Closing a window only hides it; Clear keeps running in the tray.
-                api.prevent_close();
                 if window.label() == popup::LABEL {
+                    // Keep the popup window warm in the background for instant hotkey open.
+                    api.prevent_close();
                     flows::hide_popup(window.app_handle());
-                } else {
-                    let _ = window.hide();
                 }
+                // Settings is destroyed on close to free its WebView2 renderer; Clear keeps running in the tray.
             }
             WindowEvent::Focused(false) if window.label() == popup::LABEL => {
                 let state = window.app_handle().state::<AppState>();

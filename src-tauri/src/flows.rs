@@ -105,8 +105,7 @@ pub fn llm_target(settings: &crate::settings::Settings) -> llm::Target {
 }
 
 /// Why generation can't run yet, if anything is missing.
-fn provider_problem(settings: &crate::settings::Settings) -> Option<String> {
-    let t = llm_target(settings);
+fn provider_problem_for(t: &llm::Target) -> Option<String> {
     let preset = llm::preset(&t.provider)?;
     if preset.needs_key && t.api_key.is_none() {
         return Some(format!("Add your {} API key in Settings to start.", preset.name));
@@ -118,6 +117,15 @@ fn provider_problem(settings: &crate::settings::Settings) -> Option<String> {
         return Some("Set the server URL in Settings > AI provider.".into());
     }
     None
+}
+
+fn schedule_clipboard_restore(pending: winsys::PendingRestore) {
+    tauri::async_runtime::spawn(async move {
+        // Apps read the clipboard asynchronously after Ctrl+V; wait briefly
+        // before restoring, and skip if the clipboard changed meanwhile.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        pending.restore_if_unchanged();
+    });
 }
 
 fn preview(text: &str) -> String {
@@ -139,6 +147,8 @@ pub fn hide_popup(app: &AppHandle) {
         p.presented = false;
         p.shown_at = None;
     }
+    *guard(&state.last_open) = None;
+    *guard(&state.session) = Session::default();
     if let Some(win) = popup::window(app) {
         let raw = popup::raw_hwnd(&win);
         if raw != 0 {
@@ -163,8 +173,8 @@ pub fn cancel_generation(app: &AppHandle) {
 /// show it anyway at a default size.
 fn present_fallback(app: &AppHandle, id: u64, focus: bool) {
     let app = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
         let state = app.state::<AppState>();
         let anchor = {
             let p = guard(&state.popup);
@@ -218,15 +228,20 @@ pub fn open_menu_with(app: &AppHandle, capture: bool, autorun: Option<AutoRun>) 
         let reading = capture && target != 0;
         // Ask whether the field is editable while the selection is copied.
         let editable_check = (target != 0).then(|| winsys::EditableCheck::start(target));
-        let mut text = if reading { winsys::capture_selection(target) } else { None };
+        let saved = reading.then(winsys::snapshot_clipboard);
+        let mut text = match &saved {
+            Some(s) => winsys::capture_selection_with(target, s),
+            None => None,
+        };
+        let uia_budget_ms = if text.is_none() { 350 } else { 160 };
         let (editable, active_input) = match editable_check {
-            Some(c) => c.wait_detailed(),
+            Some(c) => c.wait_detailed(uia_budget_ms),
             None => (false, false),
         };
         // If nothing was selected and an editable input field is active, select
         // all text in that field so any action can operate on it directly.
-        if reading && text.is_none() && active_input && !winsys::is_terminal_window(target) {
-            text = winsys::capture_all_in_field(target);
+        if let Some(s) = saved.as_ref().filter(|_| text.is_none() && active_input && !winsys::is_terminal_window(target)) {
+            text = winsys::capture_all_in_field_with(s);
         }
         let copied_at = started.elapsed();
         state.busy.store(false, Ordering::SeqCst);
@@ -275,8 +290,9 @@ fn present_menu(
 ) {
     let state = app.state::<AppState>();
     let settings = guard(&state.settings).clone();
+    let t = llm_target(&settings);
     let chars = text.chars().count();
-    let mut problem = provider_problem(&settings);
+    let mut problem = provider_problem_for(&t);
     if chars > MAX_CHARS {
         problem = Some(format!(
             "That selection is {chars} characters. Clear works on up to {MAX_CHARS} at a time; select a smaller part."
@@ -293,7 +309,6 @@ fn present_menu(
         }
         p.anchor = anchor;
     }
-    let t = llm_target(&settings);
     let payload = OpenPayload {
         id,
         has_selection: !text.trim().is_empty(),
@@ -343,8 +358,8 @@ pub fn show_toast(app: &AppHandle, state_name: &str, text: &str) {
     };
     if let Some(linger) = linger {
         let app = app.clone();
-        thread::spawn(move || {
-            thread::sleep(linger);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(linger).await;
             let state = app.state::<AppState>();
             let still_showing = {
                 let p = guard(&state.popup);
@@ -362,18 +377,25 @@ fn record_history(app: &AppHandle, action: &str, input: &str, output: &str) {
     if !guard(&state.settings).history_enabled {
         return;
     }
-    let mut list = guard(&state.history);
-    list.insert(
-        0,
-        HistoryEntry {
-            ts: history::now_ms(),
-            action: action.to_string(),
-            input: input.to_string(),
-            output: output.to_string(),
-        },
-    );
-    list.truncate(history::MAX_ENTRIES);
-    let _ = history::save(&state.history_path, &list);
+    let snapshot = {
+        let mut slot = guard(&state.history);
+        let list = state.ensure_history(&mut slot);
+        list.insert(
+            0,
+            HistoryEntry {
+                ts: history::now_ms(),
+                action: action.to_string(),
+                input: input.to_string(),
+                output: output.to_string(),
+            },
+        );
+        list.truncate(history::MAX_ENTRIES);
+        list.clone()
+    };
+    let path = state.history_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = history::save(&path, &snapshot);
+    });
 }
 
 /// A shortcut that transforms the selection in place without opening the menu.
@@ -408,19 +430,21 @@ pub fn run_direct(app: &AppHandle, action: &str) {
         guard(&state.popup).anchor = anchor;
 
         let settings = guard(&state.settings).clone();
-        if let Some(problem) = provider_problem(&settings) {
+        let target = llm_target(&settings);
+        if let Some(problem) = provider_problem_for(&target) {
             show_toast(&app, "error", &problem);
             done();
             return;
         }
         // Ask whether the field is editable while the selection is copied.
         let editable_check = winsys::EditableCheck::start(fg);
-        let mut captured = winsys::capture_selection(fg);
-        let (editable, active_input) = editable_check.wait_detailed();
+        let saved = winsys::snapshot_clipboard();
+        let mut captured = winsys::capture_selection_with(fg, &saved);
+        let (editable, active_input) = editable_check.wait_detailed(350);
         // If nothing was selected and an editable input field is active, select
         // all text in that field so the shortcut operates on all of it.
         if captured.is_none() && active_input && !winsys::is_terminal_window(fg) {
-            captured = winsys::capture_all_in_field(fg);
+            captured = winsys::capture_all_in_field_with(&saved);
         }
         let input_after_copy = winsys::last_input_tick();
         let copied_at = started.elapsed();
@@ -455,17 +479,19 @@ pub fn run_direct(app: &AppHandle, action: &str) {
         show_toast(&app, "working", &format!("{}…", resolved.label));
 
         let (system, user) = actions::build_prompt(&resolved, &text);
-        let target = llm_target(&settings);
         let http = state.http.clone();
         let cancel = &state.direct_cancel;
+        let cancel_notify = &state.direct_cancel_notify;
         let result = tauri::async_runtime::block_on(async {
+            let notified = cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel.load(Ordering::SeqCst) {
+                return None;
+            }
             tokio::select! {
                 r = llm::stream(&http, &target, &system, &user, |_| {}) => Some(r),
-                _ = async {
-                    while !cancel.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                } => None,
+                _ = notified => None,
             }
         });
         let Some(result) = result else {
@@ -497,7 +523,8 @@ pub fn run_direct(app: &AppHandle, action: &str) {
                 }
                 let final_text = actions::wrap_like(&text, &cleaned);
                 match winsys::paste_into(fg, &final_text) {
-                    Ok(()) => {
+                    Ok(pending_restore) => {
+                        schedule_clipboard_restore(pending_restore);
                         record_history(&app, &resolved.label, &text, &cleaned);
                         show_toast(&app, "done", "Done");
                     }
@@ -522,6 +549,7 @@ pub fn cancel_direct(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.direct_running.load(Ordering::SeqCst) {
         state.direct_cancel.store(true, Ordering::SeqCst);
+        state.direct_cancel_notify.notify_waiters();
     }
 }
 
@@ -566,7 +594,8 @@ pub fn start_generation(
 ) -> Result<GenStart, String> {
     let state = app.state::<AppState>();
     let settings = guard(&state.settings).clone();
-    if let Some(problem) = provider_problem(&settings) {
+    let target = llm_target(&settings);
+    if let Some(problem) = provider_problem_for(&target) {
         return Err(problem);
     }
     let resolved = actions::resolve(&settings, action, instruction, language)?;
@@ -582,7 +611,6 @@ pub fn start_generation(
         s.text.clone()
     };
     let (system, user) = actions::build_prompt(&resolved, &text);
-    let target = llm_target(&settings);
     let http = state.http.clone();
     let id = state.next_id();
 
@@ -592,7 +620,22 @@ pub fn start_generation(
         let emit = |kind: &str, text: String| {
             let _ = app2.emit_to(popup::LABEL, "gen", GenEvent { id, kind: kind.into(), text });
         };
-        let result = llm::stream(&http, &target, &system, &user, |delta| emit("delta", delta.to_string())).await;
+        // Emit the first token immediately for snappy TTFT, then coalesce rapid
+        // follow-up tokens every ~20 ms to avoid cross-process IPC storms on fast models.
+        let mut pending = String::new();
+        let mut last_emit: Option<Instant> = None;
+        let result = llm::stream(&http, &target, &system, &user, |delta| {
+            pending.push_str(delta);
+            let due = last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(20));
+            if due {
+                emit("delta", std::mem::take(&mut pending));
+                last_emit = Some(Instant::now());
+            }
+        })
+        .await;
+        if !pending.is_empty() {
+            emit("delta", pending);
+        }
         match result {
             Ok(full) => emit("done", actions::clean_output(&text, &full)),
             Err(e) => emit("error", e),
@@ -628,12 +671,18 @@ pub fn apply_result(app: &AppHandle, text: &str, mode: &str) -> Result<(), Strin
             record_history(app, &label, &session.text, text);
             let app = app.clone();
             let text = text.to_string();
-            thread::spawn(move || {
+            tauri::async_runtime::spawn(async move {
                 // Let the popup finish hiding before switching windows.
-                thread::sleep(Duration::from_millis(60));
-                if let Err(e) = winsys::paste_into(session.target, &final_text) {
-                    let _ = winsys::set_clipboard_text(&text);
-                    show_toast(&app, "error", &format!("{e} The result was copied to your clipboard."));
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let target = session.target;
+                let res = tauri::async_runtime::spawn_blocking(move || winsys::paste_into(target, &final_text)).await;
+                match res {
+                    Ok(Ok(pending_restore)) => schedule_clipboard_restore(pending_restore),
+                    Ok(Err(e)) => {
+                        let _ = winsys::set_clipboard_text(&text);
+                        show_toast(&app, "error", &format!("{e} The result was copied to your clipboard."));
+                    }
+                    Err(_) => {}
                 }
             });
             Ok(())

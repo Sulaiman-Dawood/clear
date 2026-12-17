@@ -394,12 +394,22 @@ textarea.result:focus {
 }
 
 .result.skeleton span {
+  position: relative;
   display: block;
   height: 10px;
   border-radius: var(--radius-small);
-  background: linear-gradient(90deg, var(--skeleton-a) 25%, var(--skeleton-b) 45%, var(--skeleton-a) 65%);
-  background-size: 300% 100%;
+  background: var(--skeleton-a);
+  overflow: hidden;
+}
+
+.result.skeleton span::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, var(--skeleton-b) 50%, transparent 100%);
+  transform: translateX(-100%);
   animation: shimmer 1.3s ease-in-out infinite;
+  will-change: transform;
 }
 
 .result.skeleton span:nth-child(1) { width: 92%; }
@@ -407,13 +417,13 @@ textarea.result:focus {
 .result.skeleton span:nth-child(3) { width: 86%; }
 .result.skeleton span:nth-child(4) { width: 54%; }
 
-.result.skeleton[dir="rtl"] span {
+.result.skeleton[dir="rtl"] span::after {
   animation-direction: reverse;
 }
 
 @keyframes shimmer {
-  from { background-position: 100% 0; }
-  to { background-position: 0 0; }
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
 }
 
 /* No grip until there is text, so it never has to switch sides. */

@@ -150,6 +150,7 @@ pub struct AppInfo {
     pub version: String,
     pub config_dir: String,
     pub keychain_service: String,
+    pub initial_section: Option<String>,
 }
 
 fn key_status() -> BTreeMap<String, bool> {
@@ -170,6 +171,7 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         version: app.package_info().version.to_string(),
         config_dir: state.config_dir.display().to_string(),
         keychain_service: secrets::service_name().to_string(),
+        initial_section: guard(&state.pending_settings_section).take(),
     }
 }
 
@@ -334,12 +336,13 @@ pub fn pause_hotkeys(app: AppHandle, paused: bool) -> BTreeMap<String, String> {
 
 #[tauri::command]
 pub fn get_history(state: State<'_, AppState>) -> Vec<HistoryEntry> {
-    guard(&state.history).clone()
+    let mut slot = guard(&state.history);
+    state.ensure_history(&mut slot).clone()
 }
 
 #[tauri::command]
 pub fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    guard(&state.history).clear();
+    *guard(&state.history) = Some(Vec::new());
     match std::fs::remove_file(&state.history_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -405,7 +408,7 @@ pub fn reset_all(app: AppHandle, state: State<'_, AppState>) -> Result<AppInfo, 
     }
     let _ = std::fs::remove_file(&state.settings_path);
     let _ = std::fs::remove_file(&state.history_path);
-    guard(&state.history).clear();
+    *guard(&state.history) = Some(Vec::new());
     let mut fresh = Settings::default();
     fresh.normalize();
     {
@@ -430,6 +433,18 @@ pub fn open_settings(app: &AppHandle, section: Option<&str>) {
         if let Some(section) = section {
             let _ = app.emit_to("settings", "navigate", section.to_string());
         }
+        return;
+    }
+    let state = app.state::<AppState>();
+    *guard(&state.pending_settings_section) = section.map(str::to_string);
+    let theme = guard(&state.settings).theme.clone();
+    let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "settings").cloned() else {
+        return;
+    };
+    if let Ok(win) = tauri::WebviewWindowBuilder::from_config(app, &cfg).and_then(|b| b.build()) {
+        let _ = win.set_theme(crate::native_theme(&theme));
+        let _ = win.show();
+        let _ = win.set_focus();
     }
 }
 

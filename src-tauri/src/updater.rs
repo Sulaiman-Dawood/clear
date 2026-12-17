@@ -5,7 +5,9 @@
 //! PE header, and runs it silently (`/S /UPDATE /R`) so Clear updates itself
 //! and relaunches automatically.
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -230,17 +232,46 @@ async fn download(app: &AppHandle, version: &str, url: &str, expected_size: u64)
         return Err("Update redirected to an untrusted host.".into());
     }
 
-    let bytes = resp.bytes().await.map_err(|e| format!("Download interrupted: {e}"))?;
-    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
-        return Err("Downloaded update is not a valid Windows installer.".into());
-    }
-    if expected_size > 0 && bytes.len() as u64 != expected_size {
-        return Err("Downloaded update size did not match GitHub release.".into());
-    }
-
     let final_path = temp_installer_path(version);
     let tmp_path = final_path.with_extension("exe.tmp");
-    std::fs::write(&tmp_path, &bytes).map_err(|e| format!("Couldn't save update: {e}"))?;
+    let file = std::fs::File::create(&tmp_path).map_err(|e| format!("Couldn't save update: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    let mut stream = resp.bytes_stream();
+    let mut total: u64 = 0;
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+
+    let write_res: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
+            if magic_len < 2 {
+                let take = (2 - magic_len).min(chunk.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+                magic_len += take;
+                if magic_len == 2 && &magic != b"MZ" {
+                    return Err("Downloaded update is not a valid Windows installer.".into());
+                }
+            }
+            writer.write_all(&chunk).map_err(|e| format!("Couldn't save update: {e}"))?;
+            total += chunk.len() as u64;
+        }
+        writer.flush().map_err(|e| format!("Couldn't save update: {e}"))?;
+        if magic_len < 2 || &magic != b"MZ" {
+            return Err("Downloaded update is not a valid Windows installer.".into());
+        }
+        if expected_size > 0 && total != expected_size {
+            return Err("Downloaded update size did not match GitHub release.".into());
+        }
+        Ok(())
+    }
+    .await;
+
+    drop(writer);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("Couldn't stage update: {e}"))?;
     Ok(final_path)
